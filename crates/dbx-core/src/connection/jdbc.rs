@@ -807,7 +807,14 @@ fn read_zip_entry(
         return Err(format!("Offline package entry is too large: {entry_name}"));
     }
     let mut bytes = Vec::with_capacity(entry.size().try_into().unwrap_or(0));
-    entry.read_to_end(&mut bytes).map_err(|err| format!("Failed to read offline package entry {entry_name}: {err}"))?;
+    // The header size is attacker-controlled; bound the decompressed bytes too.
+    (&mut entry)
+        .take(max_size.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("Failed to read offline package entry {entry_name}: {err}"))?;
+    if bytes.len() as u64 > max_size {
+        return Err(format!("Offline package entry is too large: {entry_name}"));
+    }
     Ok(bytes)
 }
 
@@ -1224,8 +1231,14 @@ fn maven_bundle_id(coordinate: &str) -> String {
     }
 }
 
+/// A bundle id becomes one directory name under the JDBC driver stores, so it
+/// must never resolve to the store itself or to its parent. `.` and `..` pass
+/// the character allowlist, so they are rejected explicitly, matching the
+/// agent offline identifier rule.
 fn is_safe_bundle_id(bundle_id: &str) -> bool {
-    !bundle_id.is_empty() && bundle_id.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+    !bundle_id.is_empty()
+        && !matches!(bundle_id, "." | "..")
+        && bundle_id.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
 }
 
 fn file_sha256(path: &Path) -> Result<String, String> {
@@ -1400,6 +1413,26 @@ mod tests {
         );
         assert!(is_safe_bundle_id("org.apache.hive_hive-jdbc_4.0.1_standalone"));
         assert!(!is_safe_bundle_id("../hive"));
+        for dot_only in [".", ".."] {
+            assert!(!is_safe_bundle_id(dot_only), "{dot_only:?} must not name a bundle directory");
+        }
+    }
+
+    #[test]
+    fn deleting_a_dot_only_bundle_id_keeps_the_driver_stores() {
+        let root = tempfile::tempdir().unwrap();
+        let maven_dir = jdbc_maven_drivers_dir(root.path());
+        let local_dir = jdbc_local_drivers_dir(root.path());
+        std::fs::create_dir_all(maven_dir.join("kept-maven")).unwrap();
+        std::fs::create_dir_all(local_dir.join("kept-local")).unwrap();
+
+        for bundle_id in [".", ".."] {
+            assert!(delete_jdbc_maven_bundle(root.path(), bundle_id).is_err());
+            assert!(delete_jdbc_local_bundle(root.path(), bundle_id).is_err());
+        }
+
+        assert!(maven_dir.join("kept-maven").is_dir());
+        assert!(local_dir.join("kept-local").is_dir());
     }
 
     #[test]
