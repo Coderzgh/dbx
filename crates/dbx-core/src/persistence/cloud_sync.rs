@@ -26,6 +26,7 @@ use crate::connection_secrets::{
     CASSANDRA_KEYSTORE_PASSWORD_KEY, CASSANDRA_TRUSTSTORE_PASSWORD_KEY, MQTT_AUTH_PASSWORD_KEY,
     MQ_AUTH_API_KEY_VALUE_KEY, MQ_AUTH_CLIENT_SECRET_KEY, MQ_AUTH_PASSWORD_KEY, MQ_AUTH_TOKEN_KEY,
     MQ_TOKEN_SIGNING_KEY, NACOS_AUTH_PASSWORD_KEY, NACOS_RNACOS_CONSOLE_PASSWORD_KEY, PLUGIN_CONNECTION_SECRET_PREFIX,
+    SALESFORCE_AUTH_CLIENT_SECRET_KEY, SALESFORCE_AUTH_PASSWORD_KEY, SALESFORCE_AUTH_REFRESH_TOKEN_KEY,
 };
 use crate::models::connection::{ConnectionConfig, DatabaseType, TransportLayerConfig};
 use crate::saved_sql::SavedSqlLibrary;
@@ -67,6 +68,9 @@ const SECRET_KEYS: &[&str] = &[
     NACOS_RNACOS_CONSOLE_PASSWORD_KEY,
     CASSANDRA_TRUSTSTORE_PASSWORD_KEY,
     CASSANDRA_KEYSTORE_PASSWORD_KEY,
+    SALESFORCE_AUTH_CLIENT_SECRET_KEY,
+    SALESFORCE_AUTH_REFRESH_TOKEN_KEY,
+    SALESFORCE_AUTH_PASSWORD_KEY,
 ];
 const SSH_TUNNEL_SECRET_PREFIX: &str = "ssh_tunnels.";
 const TRANSPORT_LAYER_SECRET_PREFIX: &str = "transport_layers.";
@@ -2592,6 +2596,7 @@ fn scrub_connection_secrets(config: &mut ConnectionConfig) {
     scrub_mq_external_config_secrets(config);
     scrub_nacos_auth_secrets(config);
     scrub_cassandra_tls_secrets(config);
+    scrub_salesforce_auth_secrets(config);
     config.connection_secrets.clear();
 }
 
@@ -2701,6 +2706,7 @@ fn collect_connection_secrets(
     }
     push_mqtt_external_config_secret(secrets, config);
     push_cassandra_tls_secrets(secrets, config);
+    push_salesforce_auth_secrets(secrets, config);
     if config.save_password {
         push_nacos_external_config_secrets(secrets, config);
     }
@@ -2801,9 +2807,48 @@ fn push_mqtt_external_config_secret(secrets: &mut Vec<ConnectionSecretSnapshot>,
     else {
         return;
     };
-    if auth.get("kind").and_then(serde_json::Value::as_str) == Some("password") {
+    if mqtt_auth_kind_carries_password(auth) {
         push_json_secret(secrets, &config.id, MQTT_AUTH_PASSWORD_KEY, auth, "password");
     }
+}
+
+/// Password and certificate (optional username/password) auth both store
+/// `auth.password`; keep this in step with the local storage scrubber.
+fn mqtt_auth_kind_carries_password(auth: &serde_json::Map<String, serde_json::Value>) -> bool {
+    matches!(auth.get("kind").and_then(serde_json::Value::as_str), Some("password" | "certificate"))
+}
+
+fn salesforce_auth_object(config: &ConnectionConfig) -> Option<&serde_json::Map<String, serde_json::Value>> {
+    if config.db_type != DatabaseType::Salesforce {
+        return None;
+    }
+    config.external_config.as_ref()?.get("auth")?.as_object()
+}
+
+fn push_salesforce_auth_secrets(secrets: &mut Vec<ConnectionSecretSnapshot>, config: &ConnectionConfig) {
+    let Some(auth) = salesforce_auth_object(config) else {
+        return;
+    };
+    push_json_secret(secrets, &config.id, SALESFORCE_AUTH_CLIENT_SECRET_KEY, auth, "clientSecret");
+    push_json_secret(secrets, &config.id, SALESFORCE_AUTH_REFRESH_TOKEN_KEY, auth, "refreshToken");
+    push_json_secret(secrets, &config.id, SALESFORCE_AUTH_PASSWORD_KEY, auth, "password");
+}
+
+fn scrub_salesforce_auth_secrets(config: &mut ConnectionConfig) {
+    if config.db_type != DatabaseType::Salesforce {
+        return;
+    }
+    let Some(auth) = config
+        .external_config
+        .as_mut()
+        .and_then(|external| external.get_mut("auth"))
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    scrub_json_secret(auth, "clientSecret");
+    scrub_json_secret(auth, "refreshToken");
+    scrub_json_secret(auth, "password");
 }
 
 fn scrub_mq_external_config_secrets(config: &mut ConnectionConfig) {
@@ -2839,7 +2884,7 @@ fn scrub_mqtt_auth_secrets(config: &mut ConnectionConfig) {
     else {
         return;
     };
-    if auth.get("kind").and_then(serde_json::Value::as_str) == Some("password") {
+    if mqtt_auth_kind_carries_password(auth) {
         scrub_json_secret(auth, "password");
     }
 }
@@ -3552,8 +3597,9 @@ mod tests {
     };
     use crate::ai::{AiApiStyle, AiAuthMethod, AiConfig, AiConfigItem};
     use crate::connection_secrets::{
-        CASSANDRA_KEYSTORE_PASSWORD_KEY, CASSANDRA_TRUSTSTORE_PASSWORD_KEY, NACOS_AUTH_PASSWORD_KEY,
-        NACOS_RNACOS_CONSOLE_PASSWORD_KEY, PLUGIN_CONNECTION_SECRET_PREFIX,
+        CASSANDRA_KEYSTORE_PASSWORD_KEY, CASSANDRA_TRUSTSTORE_PASSWORD_KEY, MQTT_AUTH_PASSWORD_KEY,
+        NACOS_AUTH_PASSWORD_KEY, NACOS_RNACOS_CONSOLE_PASSWORD_KEY, PLUGIN_CONNECTION_SECRET_PREFIX,
+        SALESFORCE_AUTH_CLIENT_SECRET_KEY, SALESFORCE_AUTH_PASSWORD_KEY, SALESFORCE_AUTH_REFRESH_TOKEN_KEY,
     };
     use crate::models::connection::{
         default_redis_key_separator, ConnectionConfig, DatabaseType, SshTunnelConfig, TransportLayerConfig,
@@ -4424,13 +4470,67 @@ mod tests {
         assert!(!public_json.contains("plugin-secret"));
         assert!(super::SECRET_KEYS.contains(&"init_script"));
 
-        let mut mqtt = config.clone();
+        // Certificate auth stores its optional client password in the same field.
+        for kind in ["password", "certificate"] {
+            let mut mqtt = config.clone();
+            mqtt.db_type = DatabaseType::Mqtt;
+            mqtt.external_config = Some(serde_json::json!({
+                "auth": { "kind": kind, "username": "mqtt-user", "password": "mqtt-secret" }
+            }));
+            scrub_connection_secrets(&mut mqtt);
+            assert_eq!(mqtt.external_config.as_ref().unwrap()["auth"]["password"], "", "MQTT {kind} auth");
+        }
+
+        let mut salesforce = config.clone();
+        salesforce.db_type = DatabaseType::Salesforce;
+        salesforce.external_config = Some(salesforce_auth_external_config());
+        scrub_connection_secrets(&mut salesforce);
+        let public_json = serde_json::to_string(&salesforce).unwrap();
+        for secret in ["sf-client-secret", "sf-refresh-token", "sf-password"] {
+            assert!(!public_json.contains(secret), "{secret} leaked into public sync metadata");
+        }
+        assert_eq!(salesforce.external_config.as_ref().unwrap()["auth"]["clientId"], "sf-client-id");
+    }
+
+    fn salesforce_auth_external_config() -> serde_json::Value {
+        serde_json::json!({
+            "auth": {
+                "kind": "oauth",
+                "clientId": "sf-client-id",
+                "clientSecret": "sf-client-secret",
+                "refreshToken": "sf-refresh-token",
+                "password": "sf-password"
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn salesforce_and_mqtt_certificate_secrets_move_to_sensitive_sync_payload() {
+        let mut salesforce = postgres_connection("salesforce", "");
+        salesforce.db_type = DatabaseType::Salesforce;
+        salesforce.external_config = Some(salesforce_auth_external_config());
+        let mut mqtt = postgres_connection("mqtt-certificate", "");
         mqtt.db_type = DatabaseType::Mqtt;
-        mqtt.external_config = Some(serde_json::json!({
-            "auth": { "kind": "password", "username": "mqtt-user", "password": "mqtt-secret" }
-        }));
-        scrub_connection_secrets(&mut mqtt);
-        assert_eq!(mqtt.external_config.as_ref().unwrap()["auth"]["password"], "");
+        mqtt.external_config =
+            Some(serde_json::json!({ "auth": { "kind": "certificate", "password": "mqtt-cert-secret" } }));
+
+        let storage =
+            crate::persistence::test_storage::open(&temp_db_path("salesforce-sensitive-payload")).await.unwrap();
+        let payload = build_sensitive_payload(&storage, &[salesforce, mqtt], &[]).await.unwrap();
+        for (connection_id, key, value) in [
+            ("salesforce", SALESFORCE_AUTH_CLIENT_SECRET_KEY, "sf-client-secret"),
+            ("salesforce", SALESFORCE_AUTH_REFRESH_TOKEN_KEY, "sf-refresh-token"),
+            ("salesforce", SALESFORCE_AUTH_PASSWORD_KEY, "sf-password"),
+            ("mqtt-certificate", MQTT_AUTH_PASSWORD_KEY, "mqtt-cert-secret"),
+        ] {
+            assert!(
+                payload.connection_secrets.iter().any(|secret| {
+                    secret.connection_id == connection_id && secret.key == key && secret.secret == value
+                }),
+                "{connection_id} / {key} missing from the encrypted payload"
+            );
+        }
+        super::validate_sensitive_payload(&payload).unwrap();
     }
 
     #[tokio::test]
