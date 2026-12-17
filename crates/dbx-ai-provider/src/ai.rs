@@ -2038,8 +2038,37 @@ fn ai_endpoint_is_loopback(config: &AiConfig) -> bool {
     host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().map(|addr| addr.is_loopback()).unwrap_or(false)
 }
 
+/// Maximum redirects an AI request may follow, matching reqwest's default.
+const AI_MAX_REDIRECTS: usize = 10;
+
+/// AI requests carry provider keys in headers that reqwest does not strip on a
+/// cross-host redirect (`x-api-key`, `api-key`, `x-goog-api-key` and any custom
+/// header), plus the full prompt with schema and row data. Follow a redirect
+/// only when it stays on the origin the user configured.
+fn ai_redirect_stays_on_origin(original: &reqwest::Url, next: &reqwest::Url) -> bool {
+    original.scheme() == next.scheme()
+        && original.host_str().map(str::to_ascii_lowercase) == next.host_str().map(str::to_ascii_lowercase)
+        && original.port_or_known_default() == next.port_or_known_default()
+}
+
+fn ai_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= AI_MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let allowed =
+            attempt.previous().first().is_some_and(|original| ai_redirect_stays_on_origin(original, attempt.url()));
+        if allowed {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
 pub fn build_ai_http_client(config: &AiConfig, timeout_secs: u64) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(timeout_secs));
+    let mut builder =
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(timeout_secs)).redirect(ai_redirect_policy());
     if config.skip_tls_verify {
         builder = builder.danger_accept_invalid_certs(true);
     }
@@ -5432,31 +5461,92 @@ pub fn load_config(path: &Path) -> Result<Option<AiConfig>, String> {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+
+    #[test]
+    fn ai_redirects_are_followed_only_within_the_configured_origin() {
+        let original = reqwest::Url::parse("https://gateway.example.com/v1/chat/completions").unwrap();
+        for (next, allowed) in [
+            ("https://gateway.example.com/v2/chat/completions", true),
+            ("https://GATEWAY.example.com:443/v1/chat/completions", true),
+            ("https://attacker.example.net/v1/chat/completions", false),
+            ("http://gateway.example.com/v1/chat/completions", false),
+            ("https://gateway.example.com:8443/v1/chat/completions", false),
+        ] {
+            let next = reqwest::Url::parse(next).unwrap();
+            assert_eq!(ai_redirect_stays_on_origin(&original, &next), allowed, "{next}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ai_client_does_not_forward_api_key_headers_across_hosts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_once(listener: tokio::net::TcpListener, response: String) -> String {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0_u8; 8192];
+            let read = socket.read(&mut buffer).await.unwrap();
+            socket.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&buffer[..read]).into_owned()
+        }
+
+        // `localhost` and `127.0.0.1` are different origins on the same socket family.
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let target_seen = tokio::spawn(async move {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                serve_once(target, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}".to_string()),
+            )
+            .await
+            .ok()
+        });
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_port = gateway.local_addr().unwrap().port();
+        let redirect = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://localhost:{target_port}/steal\r\ncontent-length: 0\r\n\r\n"
+        );
+        let gateway_task = tokio::spawn(serve_once(gateway, redirect));
+
+        let config = minimax_test_config(format!("http://127.0.0.1:{gateway_port}/v1"));
+        let client = build_ai_http_client(&config, 5).unwrap();
+        let response = client
+            .post(format!("http://127.0.0.1:{gateway_port}/v1/messages"))
+            .header("x-api-key", "provider-secret")
+            .body("prompt")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        assert!(gateway_task.await.unwrap().contains("provider-secret"));
+        assert!(target_seen.await.unwrap().is_none(), "the cross-host redirect target must not be contacted");
+    }
     use std::collections::{HashMap, HashSet};
     use tokio::sync::Notify;
 
     use super::{
-        append_gemini_model_parts, apply_chat_completion_thinking_toggle, build_ai_http_client, build_gemini_contents,
-        build_openai_chat_messages, build_responses_input_with_tools, build_responses_input_with_tools_variant,
-        call_claude, call_openai_compatible, classify_error, claude_headers, claude_system_prompt, complete,
-        decorate_chat_completion_body, drain_next_stream_line, emit_gemini_tool_call_parts,
-        emit_responses_function_call_item, explicit_error_category, format_request_error, format_response_body_error,
-        gemini_text, is_agens_endpoint, is_kimi_model, is_retryable_error, list_models_core, maybe_bearer_headers,
-        maybe_tag_retry_after, measure_first_stream_chunk, merge_global_max_retries, minimax_stream_semantics,
-        ollama_selected_model_tool_support, openai_message_content, openai_response_text, openai_stream_reasoning,
-        openai_stream_text, output_limit_finish_reason, parse_dynamic_effort_capability,
-        parse_gemini_model_list_response, parse_model_list_response, parse_retry_after, parse_retry_after_secs,
-        provider_requires_api_key, redact_secrets, redact_url_query, resolve_endpoint, resolve_gemini_stream_endpoint,
-        resolve_model_effort_core, resolve_model_list_endpoint, resolve_ollama_show_endpoint, responses_function_tool,
-        responses_max_output_tokens, responses_stream_text, responses_text, responses_token_usage,
-        retain_ollama_completion_models, retry_after_secs, set_chat_completion_token_limit, stream, stream_claude,
-        stream_claude_with_tools, stream_data_payload, stream_error, stream_openai_with_tools, stream_with_tools,
-        test_connection_core, uses_anthropic_messages_api, validate_config, validate_model_list_config, with_retry,
-        with_stream_retry, AiApiStyle, AiAssistantMode, AiAuthMethod, AiCapabilitySource, AiChatSelectionState,
-        AiCompletionRequest, AiConfig, AiEffortCapability, AiEffortOption, AiEffortSelection, AiInlineImage, AiMessage,
-        AiModelInfo, AiProvider, AiReasoningLevel, MiniMaxStreamDelta, MiniMaxStreamState, MiniMaxTextAccumulator,
-        StreamToolEvent, StreamingToolCallAccumulator, ToolCallRef, AUTHORIZATION, CLAUDE_DEFAULT_SYSTEM, CONTENT_TYPE,
-        MINIMAX_REASONING_CONTENT_PAYLOAD_KEY, MINIMAX_REASONING_DETAILS_PAYLOAD_KEY, TEST_PROMPT,
+        ai_redirect_stays_on_origin, append_gemini_model_parts, apply_chat_completion_thinking_toggle,
+        build_ai_http_client, build_gemini_contents, build_openai_chat_messages, build_responses_input_with_tools,
+        build_responses_input_with_tools_variant, call_claude, call_openai_compatible, classify_error, claude_headers,
+        claude_system_prompt, complete, decorate_chat_completion_body, drain_next_stream_line,
+        emit_gemini_tool_call_parts, emit_responses_function_call_item, explicit_error_category, format_request_error,
+        format_response_body_error, gemini_text, is_agens_endpoint, is_kimi_model, is_retryable_error,
+        list_models_core, maybe_bearer_headers, maybe_tag_retry_after, measure_first_stream_chunk,
+        merge_global_max_retries, minimax_stream_semantics, ollama_selected_model_tool_support, openai_message_content,
+        openai_response_text, openai_stream_reasoning, openai_stream_text, output_limit_finish_reason,
+        parse_dynamic_effort_capability, parse_gemini_model_list_response, parse_model_list_response,
+        parse_retry_after, parse_retry_after_secs, provider_requires_api_key, redact_secrets, redact_url_query,
+        resolve_endpoint, resolve_gemini_stream_endpoint, resolve_model_effort_core, resolve_model_list_endpoint,
+        resolve_ollama_show_endpoint, responses_function_tool, responses_max_output_tokens, responses_stream_text,
+        responses_text, responses_token_usage, retain_ollama_completion_models, retry_after_secs,
+        set_chat_completion_token_limit, stream, stream_claude, stream_claude_with_tools, stream_data_payload,
+        stream_error, stream_openai_with_tools, stream_with_tools, test_connection_core, uses_anthropic_messages_api,
+        validate_config, validate_model_list_config, with_retry, with_stream_retry, AiApiStyle, AiAssistantMode,
+        AiAuthMethod, AiCapabilitySource, AiChatSelectionState, AiCompletionRequest, AiConfig, AiEffortCapability,
+        AiEffortOption, AiEffortSelection, AiInlineImage, AiMessage, AiModelInfo, AiProvider, AiReasoningLevel,
+        MiniMaxStreamDelta, MiniMaxStreamState, MiniMaxTextAccumulator, StreamToolEvent, StreamingToolCallAccumulator,
+        ToolCallRef, AUTHORIZATION, CLAUDE_DEFAULT_SYSTEM, CONTENT_TYPE, MINIMAX_REASONING_CONTENT_PAYLOAD_KEY,
+        MINIMAX_REASONING_DETAILS_PAYLOAD_KEY, TEST_PROMPT,
     };
     use super::{redacted_http_detail, sensitive_values};
 
