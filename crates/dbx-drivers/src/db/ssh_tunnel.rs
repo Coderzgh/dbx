@@ -1342,7 +1342,11 @@ fn read_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, String> {
 /// selected asset. The target is single-quoted because it originates in the
 /// connection configuration and is ultimately passed through a remote shell.
 fn netcat_proxy_command(remote_host: &str, remote_port: u16) -> Result<String, String> {
-    if remote_host.is_empty() || remote_host.contains('\0') || remote_host.chars().any(char::is_control) {
+    if remote_host.is_empty()
+        || remote_host.starts_with('-')
+        || remote_host.contains('\0')
+        || remote_host.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
         return Err("SSH tunnel target host is invalid".to_string());
     }
     let quoted_host = remote_host.replace('\'', "'\\''");
@@ -3455,7 +3459,9 @@ mod tests {
     fn netcat_fallback_quotes_the_target_for_the_remote_shell() {
         assert_eq!(netcat_proxy_command("10.0.0.5", 5432).unwrap(), "exec nc '10.0.0.5' 5432");
         assert_eq!(netcat_proxy_command("db'prod.internal", 3306).unwrap(), "exec nc 'db'\\''prod.internal' 3306");
-        assert!(netcat_proxy_command("db.internal\nmalicious-command", 5432).is_err());
+        for invalid in ["db.internal\nmalicious-command", "-e", "-c", "db.internal 5432"] {
+            assert!(netcat_proxy_command(invalid, 5432).is_err(), "expected {invalid:?} to be rejected");
+        }
     }
 
     // --- MITM hardening: a changed/unknown host never receives the password ---

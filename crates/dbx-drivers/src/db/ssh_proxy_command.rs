@@ -110,18 +110,144 @@ pub fn parse_proxy_command_argv(command: &str) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
+fn normalized_proxy_command_basename(program: &str) -> String {
+    let basename = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let basename = basename.strip_suffix(".exe").or_else(|| basename.strip_suffix(".EXE")).unwrap_or(basename);
+    basename.to_ascii_lowercase()
+}
+
 /// Returns `Ok(())` when the program is on the allowlist, otherwise a message
 /// naming the allowed binaries.
 pub fn validate_proxy_command_program(program: &str) -> Result<(), String> {
-    let basename = program.rsplit(['/', '\\']).next().unwrap_or(program);
-    let basename = basename.strip_suffix(".exe").unwrap_or(basename);
-    if ALLOWED_PROXY_COMMAND_BINARIES.iter().any(|allowed| allowed.eq_ignore_ascii_case(basename)) {
+    let basename = normalized_proxy_command_basename(program);
+    if ALLOWED_PROXY_COMMAND_BINARIES.iter().any(|allowed| *allowed == basename) {
         return Ok(());
     }
     Err(format!(
         "ProxyCommand program '{program}' is not allowed; supported helpers: {}",
         ALLOWED_PROXY_COMMAND_BINARIES.join(", ")
     ))
+}
+
+fn validate_proxy_command_token_value(label: &str, value: &str) -> Result<(), String> {
+    if value.contains('\0')
+        || value.chars().any(char::is_control)
+        || value.chars().any(char::is_whitespace)
+        || value.starts_with('-')
+    {
+        return Err(format!("ProxyCommand {label} contains invalid characters"));
+    }
+    Ok(())
+}
+
+fn template_uses_token(template: &str, targets: &[char]) -> bool {
+    let mut chars = template.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            continue;
+        }
+        match chars.next() {
+            Some('%') => continue,
+            Some(token) if targets.contains(&token) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_dangerous_ssh_option(option: &str) -> bool {
+    let key =
+        option.trim_start().split(|ch: char| ch == '=' || ch.is_whitespace()).next().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        key.as_str(),
+        "proxycommand" | "localcommand" | "permitlocalcommand" | "remotecommand" | "knownhostscommand"
+    )
+}
+
+/// Rejects arguments that turn an allowlisted transport helper into an
+/// arbitrary command runner (e.g. `nc -e`, `socat EXEC:...`, `ssh -o ProxyCommand=...`).
+pub fn validate_proxy_command_args(program: &str, args: &[String]) -> Result<(), String> {
+    let basename = normalized_proxy_command_basename(program);
+    match basename.as_str() {
+        "nc" | "ncat" | "netcat" => {
+            for arg in args {
+                if arg == "--" {
+                    break;
+                }
+                let lower = arg.to_ascii_lowercase();
+                if matches!(lower.as_str(), "--exec" | "--sh-exec" | "--lua-exec")
+                    || lower.starts_with("--exec=")
+                    || lower.starts_with("--sh-exec=")
+                    || lower.starts_with("--lua-exec=")
+                {
+                    return Err(format!("ProxyCommand argument '{arg}' is not allowed for {basename}"));
+                }
+                if let Some(short_flags) = arg.strip_prefix('-') {
+                    if !short_flags.starts_with('-') && short_flags.chars().any(|flag| matches!(flag, 'e' | 'c')) {
+                        return Err(format!("ProxyCommand argument '{arg}' is not allowed for {basename}"));
+                    }
+                }
+            }
+        }
+        "socat" => {
+            for arg in args {
+                for segment in arg.split("!!") {
+                    let lower = segment.trim_start().to_ascii_lowercase();
+                    if lower.starts_with("exec:") || lower.starts_with("system:") || lower.starts_with("shell:") {
+                        return Err(format!("ProxyCommand address '{arg}' is not allowed for socat"));
+                    }
+                }
+            }
+        }
+        "ssh" => {
+            let mut iter = args.iter();
+            while let Some(arg) = iter.next() {
+                if arg == "--" {
+                    break;
+                }
+                if arg == "-o" {
+                    if let Some(option) = iter.next() {
+                        if is_dangerous_ssh_option(option) {
+                            return Err(format!("ProxyCommand ssh option '{option}' is not allowed"));
+                        }
+                    }
+                } else if let Some(option) = arg.strip_prefix("-o") {
+                    if is_dangerous_ssh_option(option) {
+                        return Err(format!("ProxyCommand ssh option '{option}' is not allowed"));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Parses the template into argv *before* expanding `%h`/`%p`/`%r`/`%n` tokens
+/// so untrusted host or user strings cannot split into extra arguments or inject
+/// options, then validates both the program and its arguments.
+pub fn build_proxy_command_argv(
+    command: &str,
+    host: &str,
+    port: u16,
+    user: &str,
+) -> Result<(String, Vec<String>), String> {
+    let raw_argv = parse_proxy_command_argv(command)?;
+    let (raw_program, raw_args) = raw_argv.split_first().expect("parse_proxy_command_argv never returns empty");
+    if template_uses_token(raw_program, &['h', 'n', 'r', 'p']) {
+        return Err("ProxyCommand program must not contain expansion tokens".to_string());
+    }
+    if raw_args.iter().any(|arg| template_uses_token(arg, &['h', 'n'])) {
+        validate_proxy_command_token_value("host", host)?;
+    }
+    if raw_args.iter().any(|arg| template_uses_token(arg, &['r'])) {
+        validate_proxy_command_token_value("user", user)?;
+    }
+    let program = raw_program.clone();
+    let args = raw_args.iter().map(|arg| expand_proxy_command_tokens(arg, host, port, user)).collect::<Vec<_>>();
+    validate_proxy_command_program(&program)?;
+    validate_proxy_command_args(&program, &args)?;
+    Ok((program, args))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -191,14 +317,12 @@ pub fn spawn_proxy_command_stream(
     port: u16,
     user: &str,
 ) -> Result<Join<ChildStdout, ChildStdin>, String> {
-    let expanded = expand_proxy_command_tokens(command, host, port, user);
-    let argv = parse_proxy_command_argv(&expanded)?;
-    let (program, args) = argv.split_first().expect("parse_proxy_command_argv never returns empty");
-    validate_proxy_command_program(program)?;
+    let (program, args) = build_proxy_command_argv(command, host, port, user)?;
+    let program = program.as_str();
 
     let spawn = |path: &std::path::Path| {
         crate::process::new_tokio_command(path)
-            .args(args)
+            .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -469,5 +593,61 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("ProxyCommand 'cloudflared'"));
         assert!(error.contains("absolute path"));
+    }
+
+    #[test]
+    fn build_argv_expands_tokens_after_parsing_and_rejects_injection() {
+        let (program, args) = build_proxy_command_argv("ssh -W %h:%p bastion", "db.internal", 22, "deploy").unwrap();
+        assert_eq!(program, "ssh");
+        assert_eq!(args, vec!["-W", "db.internal:22", "bastion"]);
+
+        for (template, host, user) in [
+            ("ssh -W %h:%p bastion", "db.internal -o ProxyCommand=id", "deploy"),
+            ("ssh -W %h:%p bastion", "-oProxyCommand=id", "deploy"),
+            ("ssh -l %r -W %h:%p bastion", "db.internal", "-oProxyCommand=id"),
+            ("ssh -l %r -W %h:%p bastion", "db.internal", "alice -v"),
+            ("%h -W 127.0.0.1:22 bastion", "nc", "deploy"),
+        ] {
+            assert!(
+                build_proxy_command_argv(template, host, 22, user).is_err(),
+                "expected rejection for template={template:?}, host={host:?}, user={user:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_argv_blocks_command_executing_helper_flags() {
+        for command in [
+            "nc -e /bin/sh %h %p",
+            "nc -vc /bin/sh %h %p",
+            "ncat --sh-exec id %h %p",
+            "ncat --exec=/bin/sh %h %p",
+            "ncat --lua-exec=evil.lua %h %p",
+            "socat - EXEC:/bin/sh",
+            "socat STDIO SYSTEM:id",
+            "socat STDIO TCP:%h:%p!!EXEC:/bin/sh",
+            "ssh -o ProxyCommand=id -W %h:%p bastion",
+            "ssh -oLocalCommand=id -W %h:%p bastion",
+            "ssh -o PermitLocalCommand=yes -W %h:%p bastion",
+            "ssh -o RemoteCommand=id bastion",
+            "ssh -o KnownHostsCommand=id -W %h:%p bastion",
+        ] {
+            assert!(
+                build_proxy_command_argv(command, "db.internal", 22, "deploy").is_err(),
+                "expected dangerous helper command to be rejected: {command}"
+            );
+        }
+
+        for safe_command in [
+            "nc -X connect -x proxy:8080 %h %p",
+            "socat - PROXY:proxy:%h:%p,proxyport=8080",
+            "ssh -o StrictHostKeyChecking=yes -W %h:%p bastion",
+            "cloudflared access ssh --hostname %h",
+        ] {
+            assert!(
+                build_proxy_command_argv(safe_command, "db.internal", 22, "deploy").is_ok(),
+                "expected safe helper command to succeed: {safe_command}"
+            );
+        }
     }
 }
