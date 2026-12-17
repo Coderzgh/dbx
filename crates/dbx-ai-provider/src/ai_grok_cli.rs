@@ -270,12 +270,10 @@ pub fn grok_cli_env(config: &AiConfig) -> Result<Vec<(String, String)>, String> 
 
 /// Grok MCP tool names are `server__tool` (no `mcp__` prefix). Permission rules
 /// must use `MCPTool(server__tool)` form — `mcp__server__tool` never matches.
+/// Avoid `MCPTool(dbx__*)` so Ask mode and non-interactive runs cannot auto-approve
+/// query or irreversible write tools outside `dbx_mcp_enabled_tools`.
 fn grok_mcp_permission_rules(options: &GrokRunOptions) -> Vec<String> {
-    let mut rules = vec!["MCPTool(dbx__*)".to_string()];
-    for tool in dbx_mcp_enabled_tools(options.agent_mode) {
-        rules.push(format!("MCPTool(dbx__{tool})"));
-    }
-    rules
+    dbx_mcp_enabled_tools(options.agent_mode).iter().map(|tool| format!("MCPTool(dbx__{tool})")).collect()
 }
 
 fn grok_mcp_config_toml(options: &GrokRunOptions) -> String {
@@ -863,9 +861,10 @@ mod tests {
         assert!(command.args.iter().any(|arg| arg == "--always-approve"));
         assert!(command.args.windows(2).any(|pair| pair == ["--model", "grok-4.5"]));
         assert!(command.args.iter().any(|arg| arg == "--disable-web-search"));
-        // Grok permission rule form — not Claude-style mcp__server__tool.
-        assert!(command.args.windows(2).any(|pair| pair == ["--allow", "MCPTool(dbx__*)"]));
+        // Grok permission rule form — explicit per-tool rules, no wildcard and no mcp__ prefix.
+        assert!(!command.args.iter().any(|arg| arg == "MCPTool(dbx__*)"));
         assert!(command.args.windows(2).any(|pair| pair == ["--allow", "MCPTool(dbx__dbx_list_tables)"]));
+        assert!(!command.args.iter().any(|arg| arg == "MCPTool(dbx__dbx_salesforce_apply_write)"));
         assert!(!command.args.iter().any(|arg| arg.contains("mcp__dbx__")));
     }
 
@@ -1071,7 +1070,15 @@ esac
         assert!(toml.contains("DBX_MCP_ALLOW_WRITES = \"0\""));
         assert!(toml.contains("[permission]"));
         assert!(toml.contains("use_leader = false"));
-        assert!(toml.contains("MCPTool(dbx__*)"));
+        assert!(toml.contains("MCPTool(dbx__dbx_list_tables)"));
+        assert!(!toml.contains("MCPTool(dbx__*)"));
+        assert!(!toml.contains("MCPTool(dbx__dbx_salesforce_apply_write)"));
+
+        let mut ask_options = run_options();
+        ask_options.agent_mode = false;
+        let ask_toml = grok_mcp_config_toml(&ask_options);
+        assert!(ask_toml.contains("MCPTool(dbx__dbx_list_tables)"));
+        assert!(!ask_toml.contains("MCPTool(dbx__dbx_execute_query)"));
         // Invalid fields removed: grok has no "always-approve" permission_mode,
         // and startup_timeout_sec/tool_timeout_sec/enabled_tools are not mcp_servers keys.
         assert!(!toml.contains("permission_mode"));

@@ -1,8 +1,8 @@
 use crate::agent_events::AgentEvent;
 use crate::ai::{AiCapabilitySource, AiConfig, AiEffortCapability, AiModelInfo, AiTestConnectionResult};
 use crate::ai_cli_agent::{
-    build_cli_agent_prompt, cli_command, dbx_mcp_scope_env, parse_cli_jsonl_event, run_cli_jsonl_agent,
-    CliAgentCommandSpec, CliAgentJsonlDialect, CliAgentProcessSpec, CliAgentRunOptions,
+    build_cli_agent_prompt, cli_command, dbx_mcp_enabled_tools, dbx_mcp_scope_env, parse_cli_jsonl_event,
+    run_cli_jsonl_agent, CliAgentCommandSpec, CliAgentJsonlDialect, CliAgentProcessSpec, CliAgentRunOptions,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -271,7 +271,14 @@ fn opencode_process_env(config: &AiConfig, runtime_config: Value) -> Result<Vec<
 
 fn opencode_runtime_config(options: Option<&OpenCodeRunOptions>) -> Value {
     let mut config = Map::new();
-    config.insert("permission".to_string(), json!({ "*": "deny", "dbx_*": "allow" }));
+    let mut permissions = Map::new();
+    permissions.insert("*".to_string(), Value::String("deny".to_string()));
+    if let Some(options) = options {
+        for tool in dbx_mcp_enabled_tools(options.agent_mode) {
+            permissions.insert(format!("dbx_{tool}"), Value::String("allow".to_string()));
+        }
+    }
+    config.insert("permission".to_string(), Value::Object(permissions));
 
     if let Some(options) = options {
         let command = options
@@ -890,7 +897,10 @@ mod tests {
         let runtime = opencode_runtime_config(Some(&options()));
 
         assert_eq!(runtime.pointer("/permission/*").and_then(Value::as_str), Some("deny"));
-        assert_eq!(runtime.pointer("/permission/dbx_*").and_then(Value::as_str), Some("allow"));
+        assert_eq!(runtime.pointer("/permission/dbx_*"), None);
+        assert_eq!(runtime.pointer("/permission/dbx_dbx_list_tables").and_then(Value::as_str), Some("allow"));
+        assert_eq!(runtime.pointer("/permission/dbx_dbx_execute_query").and_then(Value::as_str), Some("allow"));
+        assert_eq!(runtime.pointer("/permission/dbx_dbx_salesforce_apply_write"), None);
         assert_eq!(runtime.pointer("/mcp/dbx/command/0").and_then(Value::as_str), Some("/opt/dbx/dbx-mcp-server"));
         assert_eq!(runtime.pointer("/mcp/dbx/command/1").and_then(Value::as_str), Some("--stdio"));
         assert_eq!(
@@ -901,6 +911,16 @@ mod tests {
             runtime.pointer("/mcp/dbx/environment/DBX_MCP_SCOPE_SCHEMA").and_then(Value::as_str),
             Some("public")
         );
+
+        let mut ask_options = options();
+        ask_options.agent_mode = false;
+        let ask_runtime = opencode_runtime_config(Some(&ask_options));
+        assert_eq!(ask_runtime.pointer("/permission/dbx_dbx_list_tables").and_then(Value::as_str), Some("allow"));
+        assert_eq!(ask_runtime.pointer("/permission/dbx_dbx_execute_query"), None);
+
+        let model_check_runtime = opencode_runtime_config(None);
+        assert_eq!(model_check_runtime.pointer("/permission/*").and_then(Value::as_str), Some("deny"));
+        assert_eq!(model_check_runtime.pointer("/permission/dbx_*"), None);
     }
 
     #[test]
