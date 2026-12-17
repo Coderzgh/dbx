@@ -150,6 +150,41 @@ fn validate_export_target(file_path: &Path) -> Result<(), String> {
     }
 }
 
+/// Reject path separators, traversal segments, and whitespace in `task_id`
+/// because it is embedded into temp file names alongside the export target.
+fn validate_task_id(task_id: &str) -> Result<&str, String> {
+    if task_id.is_empty() || !task_id.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')) {
+        return Err(format!("Invalid Dameng dump task id: '{task_id}'"));
+    }
+    Ok(task_id)
+}
+
+fn create_dameng_run_temp_dir() -> Result<tempfile::TempDir, String> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("dbx-dameng-dump-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().map_err(|error| format!("Failed to create private temp dir: {error}"))
+}
+
+fn write_private_parfile(path: &Path, contents: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file =
+        options.open(path).map_err(|error| format!("Failed to write PARFILE '{}': {error}", path.display()))?;
+    file.write_all(contents.as_bytes())
+        .map_err(|error| format!("Failed to write PARFILE '{}': {error}", path.display()))
+}
+
 /// The temp `.dmp` the tool writes to during an export: same directory as the
 /// target (so the final rename stays on one volume), `.dmp` extension kept,
 /// and task-id-scoped so a leftover from an interrupted run cannot make the
@@ -363,13 +398,21 @@ pub async fn run_dameng_dump_task(
     let file_path = Path::new(&request.file_path);
     // Export writes to a sibling temp file first; only a successful run is
     // renamed over the target, so a failed export leaves the previous dump intact.
+    let task_id = match validate_task_id(&request.task_id) {
+        Ok(id) => id,
+        Err(error) => {
+            emit(DamengDumpStatus::Error, false, false, None, Some(error.clone()));
+            return Err(error);
+        }
+    };
+
     let export_temp_path = match kind {
         DamengDumpKind::Export => {
             if let Err(error) = validate_export_target(file_path) {
                 emit(DamengDumpStatus::Error, false, false, None, Some(error.clone()));
                 return Err(error);
             }
-            let temp_path = sibling_temp_dump_path(file_path, &request.task_id);
+            let temp_path = sibling_temp_dump_path(file_path, task_id);
             // A leftover from an interrupted run would make the tool prompt y/n.
             remove_if_exists(&temp_path);
             Some(temp_path)
@@ -383,13 +426,15 @@ pub async fn run_dameng_dump_task(
         }
     };
 
-    let temp_dir = std::env::temp_dir().join("dbx-dameng-dump");
-    if let Err(error) = std::fs::create_dir_all(&temp_dir) {
-        let error = format!("Failed to create temp dir '{}': {error}", temp_dir.display());
-        emit(DamengDumpStatus::Error, false, false, None, Some(error.clone()));
-        return Err(error);
-    }
-    let stem = format!("{}-{}", request.task_id, std::process::id());
+    let temp_dir_guard = match create_dameng_run_temp_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            emit(DamengDumpStatus::Error, false, false, None, Some(error.clone()));
+            return Err(error);
+        }
+    };
+    let temp_dir = temp_dir_guard.path();
+    let stem = format!("{task_id}-{}", std::process::id());
     let parfile_path = temp_dir.join(format!("{stem}.par"));
     let log_path = temp_dir.join(format!("{stem}.log"));
     let out_path = temp_dir.join(format!("{stem}.out"));
@@ -415,8 +460,7 @@ pub async fn run_dameng_dump_task(
     };
 
     let parfile_contents = build_parfile_contents(&dump_request);
-    if let Err(error) = std::fs::write(&parfile_path, parfile_contents) {
-        let error = format!("Failed to write PARFILE '{}': {error}", parfile_path.display());
+    if let Err(error) = write_private_parfile(&parfile_path, &parfile_contents) {
         emit(DamengDumpStatus::Error, false, false, None, Some(error.clone()));
         return Err(error);
     }
@@ -725,5 +769,36 @@ mod tests {
         let message = failure_message(&outcome, exit_code, &text);
         assert!(message.contains("无效的用户名或密码"), "surfaces in failure message: {message}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_task_id_rejects_traversal_and_separators() {
+        for valid in ["task-7", "export_1", "abc123"] {
+            assert_eq!(validate_task_id(valid).unwrap(), valid);
+        }
+        for invalid in ["", ".", "..", "../escape", "a/b", r"a\b", "task 1"] {
+            assert!(validate_task_id(invalid).is_err(), "expected {invalid:?} to be rejected");
+        }
+    }
+
+    #[test]
+    fn private_temp_dir_and_parfile_enforce_isolation() {
+        let dir = create_dameng_run_temp_dir().unwrap();
+        let dir_path = dir.path().to_path_buf();
+        let parfile = dir.path().join("run.par");
+        write_private_parfile(&parfile, "DIRECTORY=/tmp\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&parfile).unwrap(), "DIRECTORY=/tmp\n");
+        // Refuses to overwrite an existing file or pre-planted target.
+        assert!(write_private_parfile(&parfile, "OVERWRITE").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&parfile).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+        drop(dir);
+        assert!(!dir_path.exists());
     }
 }
