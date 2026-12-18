@@ -96,14 +96,20 @@ pub fn parse_host_network_permission(permission: &str) -> Option<&str> {
     if rest.is_empty() || rest.contains('/') || rest.contains('?') || rest.contains('#') {
         return None;
     }
-    let host = rest.split(':').next().unwrap_or_default();
+    let (host, port) = match rest.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (rest, None),
+    };
     if host.is_empty()
         || !host.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_'))
     {
         return None;
     }
-    if let Some(port) = rest.rsplit(':').next() {
-        if rest.contains(':') && (port.is_empty() || !port.chars().all(|character| character.is_ascii_digit())) {
+    if let Some(port) = port {
+        if port.is_empty()
+            || !port.chars().all(|character| character.is_ascii_digit())
+            || port.parse::<u16>().ok().is_none_or(|value| value == 0)
+        {
             return None;
         }
     }
@@ -2861,6 +2867,10 @@ mod tests {
         assert_eq!(parse_host_network_permission("host.network:https://api.vendor.com/path"), None);
         assert_eq!(parse_host_network_permission("host.network:https://api.vendor.com?q=1"), None);
         assert_eq!(parse_host_network_permission("host.network:https://api.vendor.com:notaport"), None);
+        assert_eq!(parse_host_network_permission("host.network:https://api.vendor.com:0"), None);
+        assert_eq!(parse_host_network_permission("host.network:https://api.vendor.com:70000"), None);
+        assert_eq!(parse_host_network_permission("host.network:https://a: ; script-src 'unsafe-inline' :443"), None);
+        assert_eq!(parse_host_network_permission("host.network:https://a:b:443"), None);
         assert_eq!(parse_host_network_permission("host.network:https://"), None);
     }
 
