@@ -683,6 +683,55 @@ pub enum SearchEngineQueryRisk {
     Dangerous,
 }
 
+fn search_engine_path_has_traversal(raw_path: &str) -> bool {
+    let path = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
+    if path.contains('\\') {
+        return true;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return true;
+    }
+    path.split('/').any(|segment| matches!(segment, "." | ".."))
+}
+
+fn elasticsearch_post_is_read_only(segments: &[&str]) -> bool {
+    const TERMINAL_READ_ONLY_ENDPOINTS: &[&str] = &[
+        "_search",
+        "_count",
+        "_sql",
+        "_msearch",
+        "_field_caps",
+        "_terms_enum",
+        "_validate",
+        "_explain",
+        "_rank_eval",
+        "_search_shards",
+    ];
+    match segments {
+        // Global or single-index read-only endpoints: `/_search`, `/{index}/_search`, etc.
+        [endpoint] | [_, endpoint]
+            if TERMINAL_READ_ONLY_ENDPOINTS.iter().any(|candidate| endpoint.eq_ignore_ascii_case(candidate)) =>
+        {
+            // Never allow a write/admin action in the leading segment (e.g. `/_doc/_search`).
+            !segments.first().is_some_and(|first| segments.len() == 2 && first.starts_with('_'))
+        }
+        // `/{index}/_validate/query` or `/_validate/query`
+        [validate, query] | [_, validate, query]
+            if validate.eq_ignore_ascii_case("_validate") && query.eq_ignore_ascii_case("query") =>
+        {
+            true
+        }
+        // `/{index}/_explain/{id}`
+        [index, explain, doc_id]
+            if !index.starts_with('_') && explain.eq_ignore_ascii_case("_explain") && !doc_id.is_empty() =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 pub fn classify_search_engine_query_risk(source: &str, database_type: DatabaseType) -> Option<SearchEngineQueryRisk> {
     if database_type == DatabaseType::CouchDb {
         return classify_couchdb_query_risk(source);
@@ -697,8 +746,11 @@ pub fn classify_search_engine_query_risk(source: &str, database_type: DatabaseTy
     let request_line = source.lines().next()?.trim();
     let mut parts = request_line.split_whitespace();
     let method = parts.next()?.to_ascii_uppercase();
-    let path = parts.next()?;
-    let path = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+    let raw_path = parts.next()?;
+    if search_engine_path_has_traversal(raw_path) {
+        return Some(SearchEngineQueryRisk::Dangerous);
+    }
+    let path = raw_path.split('?').next().unwrap_or(raw_path).trim_end_matches('/');
     let segments = path.split('/').filter(|segment| !segment.is_empty()).collect::<Vec<_>>();
     let has_segment = |candidate: &str| segments.iter().any(|segment| segment.eq_ignore_ascii_case(candidate));
     let has_document_id = |candidate: &str| {
@@ -710,24 +762,7 @@ pub fn classify_search_engine_query_risk(source: &str, database_type: DatabaseTy
 
     match method.as_str() {
         "GET" | "HEAD" | "OPTIONS" => Some(SearchEngineQueryRisk::ReadOnly),
-        "POST"
-            if [
-                "_search",
-                "_count",
-                "_sql",
-                "_msearch",
-                "_field_caps",
-                "_terms_enum",
-                "_validate",
-                "_explain",
-                "_rank_eval",
-                "_search_shards",
-            ]
-            .iter()
-            .any(|endpoint| has_segment(endpoint)) =>
-        {
-            Some(SearchEngineQueryRisk::ReadOnly)
-        }
+        "POST" if elasticsearch_post_is_read_only(&segments) => Some(SearchEngineQueryRisk::ReadOnly),
         "POST" if ["_doc", "_create", "_update", "_bulk"].iter().any(|endpoint| has_segment(endpoint)) => {
             Some(SearchEngineQueryRisk::Write)
         }
@@ -744,6 +779,9 @@ fn classify_couchdb_query_risk(source: &str) -> Option<SearchEngineQueryRisk> {
     let mut parts = request_line.split_whitespace();
     let method = parts.next()?.to_ascii_uppercase();
     let raw_path = parts.next()?;
+    if search_engine_path_has_traversal(raw_path) {
+        return Some(SearchEngineQueryRisk::Dangerous);
+    }
     let path = raw_path.split('?').next().unwrap_or(raw_path).trim_end_matches('/');
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 
@@ -761,9 +799,9 @@ fn classify_couchdb_query_risk(source: &str) -> Option<SearchEngineQueryRisk> {
         }
         // 视图查询（POST /{db}/_design/{doc}/_view/{name} 带 keys 等参数）只读。
         "POST"
-            if segments
-                .windows(3)
-                .any(|w| w[0].eq_ignore_ascii_case("_design") && w[2].eq_ignore_ascii_case("_view")) =>
+            if segments.len() == 5
+                && segments[1].eq_ignore_ascii_case("_design")
+                && segments[3].eq_ignore_ascii_case("_view") =>
         {
             Some(SearchEngineQueryRisk::ReadOnly)
         }
@@ -802,6 +840,9 @@ fn classify_solr_query_risk(source: &str) -> Option<SearchEngineQueryRisk> {
     let mut parts = request_line.split_whitespace();
     let method = parts.next()?.to_ascii_uppercase();
     let raw_path = parts.next()?;
+    if search_engine_path_has_traversal(raw_path) {
+        return Some(SearchEngineQueryRisk::Dangerous);
+    }
     let path = raw_path.split('?').next().unwrap_or(raw_path).trim_end_matches('/');
     let mut segments: Vec<&str> = path.split('/').filter(|segment| !segment.is_empty()).collect();
     if segments.first().is_some_and(|segment| segment.eq_ignore_ascii_case("solr")) {
@@ -3634,6 +3675,31 @@ mod tests {
 
         // Non-Solr types never take this classifier.
         assert!(classify_search_engine_query_risk("POST /mycore/update", DatabaseType::Postgres).is_none());
+
+        // Dot-segment traversal, percent-encoded traversal, and embedded read-only
+        // segments must fail closed instead of being misclassified as ReadOnly.
+        for (request, db_type) in [
+            ("POST /_search/../_reindex", DatabaseType::Elasticsearch),
+            ("POST /_search/../my_index/_delete_by_query", DatabaseType::Elasticsearch),
+            ("POST /_search/../_bulk", DatabaseType::Easysearch),
+            ("POST /_search/%2e%2e/_scripts/pwn", DatabaseType::Elasticsearch),
+            ("POST /mydb/_design/x/_view/../../../mydb/_bulk_docs", DatabaseType::CouchDb),
+            ("GET /admin/./cores?action=CREATE&name=x", DatabaseType::Solr),
+            ("GET /mycore/replication/.?command=disablereplication", DatabaseType::Solr),
+        ] {
+            assert_eq!(
+                classify_search_engine_query_risk(request, db_type),
+                Some(SearchEngineQueryRisk::Dangerous),
+                "expected {request} ({db_type:?}) to fail closed as Dangerous"
+            );
+        }
+        for request in ["POST /_doc/_search", "POST /my_index/_doc/_search"] {
+            assert_eq!(
+                classify_search_engine_query_risk(request, DatabaseType::Elasticsearch),
+                Some(SearchEngineQueryRisk::Write),
+                "expected {request} to classify as Write"
+            );
+        }
     }
 
     #[test]
