@@ -78,14 +78,13 @@ fn api_path_suffix<'a>(path: &'a str, public_base_path: &str) -> Option<&'a str>
     path.strip_prefix(base)?.strip_prefix("/api/")
 }
 
+/// Extract the API route suffix inside middleware layered on the nested `/api`
+/// router. Axum strips `/{public_base_path}/api` before the middleware runs, so
+/// a route like `/database-backups` or `/ai/stream` may legitimately start with
+/// the same characters or segment as `public_base_path` (e.g. `/db` or `/ai`).
 pub(crate) fn middleware_api_path_suffix<'a>(path: &'a str, public_base_path: &str) -> Option<&'a str> {
     if let Some(suffix) = api_path_suffix(path, public_base_path) {
         return Some(suffix);
-    }
-
-    let base = public_base_path.trim_end_matches('/');
-    if !base.is_empty() && base != "/" && path.strip_prefix(base).is_some() {
-        return None;
     }
 
     path.strip_prefix('/').filter(|suffix| !suffix.is_empty())
@@ -335,11 +334,6 @@ pub async fn auth_middleware(
         return next.run(req).await;
     }
 
-    // Non-API requests (static files) are always accessible.
-    if api_suffix.is_none() {
-        return next.run(req).await;
-    }
-
     if state.password_disabled {
         return next.run(req).await;
     }
@@ -390,6 +384,15 @@ mod tests {
         assert_eq!(middleware_api_path_suffix("/connection/list", "/"), Some("connection/list"));
         assert_eq!(middleware_api_path_suffix("/api/connection/list", "/"), Some("connection/list"));
         assert_eq!(middleware_api_path_suffix("/dbx/api/connection/list", "/dbx"), Some("connection/list"));
-        assert_eq!(middleware_api_path_suffix("/dbx/login", "/dbx"), None);
+        // Axum strips `/{public_base_path}/api` before API middleware runs, so
+        // API routes sharing a prefix or leading segment with `public_base_path`
+        // must still resolve to their API suffix.
+        assert_eq!(middleware_api_path_suffix("/database-backups", "/db"), Some("database-backups"));
+        assert_eq!(
+            middleware_api_path_suffix("/app-settings/mcp-http-status", "/app"),
+            Some("app-settings/mcp-http-status")
+        );
+        assert_eq!(middleware_api_path_suffix("/ai/stream", "/ai"), Some("ai/stream"));
+        assert_eq!(middleware_api_path_suffix("/", "/dbx"), None);
     }
 }
