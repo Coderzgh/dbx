@@ -94,11 +94,16 @@ pub struct DocsSaveRequest {
 /// absolute roots via `DBX_DOCS_NOTES_ROOTS`, injected through
 /// `WebState::notes_roots` so the containment path stays testable.
 fn notes_path_for(state: &Arc<WebState>, config: &ConnectionConfig) -> Result<std::path::PathBuf, AppError> {
+    let default_root = state.data_dir.join("docs-notes");
     let explicit = config.docs_notes_path.as_deref().map(str::trim).filter(|value| !value.is_empty());
     let Some(explicit) = explicit else {
-        return Ok(dbx_core::docs::annotations::resolve_notes_path(&config.id, None, &state.data_dir));
+        if config.id.is_empty() || matches!(config.id.as_str(), "." | "..") || config.id.contains(['/', '\\', '\0']) {
+            return Err(AppError::from("Invalid connection id for docs notes path"));
+        }
+        let default_path = dbx_core::docs::annotations::resolve_notes_path(&config.id, None, &state.data_dir);
+        return contain_within(&default_root, &default_path)
+            .ok_or_else(|| AppError::from("Resolved docs notes path is outside the allowed notes root"));
     };
-    let default_root = state.data_dir.join("docs-notes");
     let candidate = std::path::PathBuf::from(explicit);
     // Relative candidates resolve under the default root first; absolute ones
     // must prefix-match an allowlisted root (or the default). Any `..` in the
@@ -316,6 +321,12 @@ mod tests {
         assert!(notes_path_for(&state, &escaping).is_err());
         let absolute_outside = postgres_config("conn-1", Some(data_dir.join("escape.json").to_str().unwrap()));
         assert!(notes_path_for(&state, &absolute_outside).is_err());
+
+        // 未配置 docsNotesPath 时，恶意 connection.id 同样不得逃逸出 docs-notes 目录。
+        for bad_id in ["../escape", "../../plugins/repositories", "/tmp/escape", "nested/id", "."] {
+            let bad = postgres_config(bad_id, None);
+            assert!(notes_path_for(&state, &bad).is_err(), "expected connection id {bad_id:?} to be rejected");
+        }
     }
 
     #[tokio::test]
