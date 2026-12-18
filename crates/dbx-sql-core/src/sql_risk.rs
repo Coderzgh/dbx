@@ -600,9 +600,16 @@ fn value_is_falsy(value: &Value) -> bool {
 }
 
 const SIDE_EFFECT_SELECT_FUNCTIONS: &[&str] = &[
+    "dblink_exec",
     "lo_create",
+    "lo_export",
+    "lo_from_bytea",
     "lo_import",
+    "lo_put",
+    "lo_truncate",
+    "lo_truncate64",
     "lo_unlink",
+    "lo_write",
     "nextval",
     "pg_advisory_lock",
     "pg_advisory_unlock",
@@ -610,12 +617,21 @@ const SIDE_EFFECT_SELECT_FUNCTIONS: &[&str] = &[
     "pg_advisory_xact_lock",
     "pg_cancel_backend",
     "pg_reload_conf",
+    "pg_rotate_logfile",
+    "pg_switch_wal",
     "pg_terminate_backend",
     "pg_try_advisory_lock",
     "pg_try_advisory_xact_lock",
+    "set_config",
     "setval",
     "sys_cancel_backend",
 ];
+
+fn object_name_is_side_effect_function(name: &sqlparser::ast::ObjectName) -> bool {
+    name.0.last().and_then(|part| part.as_ident()).is_some_and(|ident| {
+        SIDE_EFFECT_SELECT_FUNCTIONS.iter().any(|candidate| ident.value.eq_ignore_ascii_case(candidate))
+    })
+}
 
 fn query_is_write_capable(query: &Query, detect_select_into: bool) -> bool {
     query
@@ -664,22 +680,35 @@ fn set_expr_is_dangerous(expr: &SetExpr, detect_select_into: bool) -> bool {
     }
 }
 
-fn query_calls_known_side_effect_function(query: &Query) -> bool {
-    visit_expressions(query, |expr| {
-        let is_side_effect = if let Expr::Function(function) = expr {
-            function.name.0.last().and_then(|part| part.as_ident()).is_some_and(|name| {
-                SIDE_EFFECT_SELECT_FUNCTIONS.iter().any(|candidate| name.value.eq_ignore_ascii_case(candidate))
-            })
-        } else {
-            false
-        };
-        if is_side_effect {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
+/// Walks the full query AST (including `FROM` subqueries, CTEs, `LATERAL`
+/// derived tables, and table-valued functions like `FROM lo_import(...)`).
+/// `visit_expressions` skips `FROM` subqueries and table factors.
+struct SideEffectFunctionVisitor;
+
+impl Visitor for SideEffectFunctionVisitor {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if let Expr::Function(function) = expr {
+            if object_name_is_side_effect_function(&function.name) {
+                return ControlFlow::Break(());
+            }
         }
-    })
-    .is_break()
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, table_factor: &TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Table { name, args: Some(_), .. } = table_factor {
+            if object_name_is_side_effect_function(name) {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn query_calls_known_side_effect_function(query: &Query) -> bool {
+    query.visit(&mut SideEffectFunctionVisitor).is_break()
 }
 
 /// Classify SQL risk using sqlparser AST analysis.
@@ -2034,6 +2063,11 @@ mod tests {
             "SELECT setval('user_id_seq', 42)",
             "SELECT nextval('user_id_seq')",
             "SELECT pg_terminate_backend(42)",
+            "SELECT * FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity) t",
+            "SELECT * FROM lo_import('/etc/passwd')",
+            "SELECT * FROM setval('user_id_seq', 1)",
+            "SELECT lo_export(16384, '/tmp/out')",
+            "SELECT set_config('log_statement', 'none', false)",
             "SELECT * FROM users FOR UPDATE",
             "SELECT * FROM users FOR KEY SHARE",
             "COPY users TO '/tmp/users.csv'",
