@@ -1087,7 +1087,12 @@ fn plugin_connection_params(
     if let Some(proxy) = runtime_proxy {
         runtime["proxy"] = serde_json::to_value(proxy).map_err(|error| error.to_string())?;
     }
-    let mut connection = serde_json::to_value(config).map_err(|error| error.to_string())?;
+    // Transport layers (SSH bastions, proxies, HTTP tunnels) are established
+    // by the host before invoking the plugin sidecar; never forward their
+    // plaintext credentials or private-key paths into the plugin payload.
+    let mut sanitized_config = config.clone();
+    sanitized_config.transport_layers.clear();
+    let mut connection = serde_json::to_value(&sanitized_config).map_err(|error| error.to_string())?;
     // Hostless endpoint-based plugins (such as S3 Browser) read
     // `external_config.endpoint` instead of `runtime.host`/`runtime.port`.
     // Rewrite only the ephemeral lifecycle payload when a static tunnel is active.
@@ -1652,6 +1657,74 @@ mod tests {
         assert_eq!(with["runtime"]["proxy"]["host"], "127.0.0.1");
         assert_eq!(with["runtime"]["proxy"]["port"], 1080);
         assert_eq!(with["runtime"]["proxy"]["username"], "user");
+    }
+
+    #[test]
+    fn plugin_connection_params_strips_host_transport_layer_secrets() {
+        let mut config: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "conn-plugin-tunnel",
+            "name": "Plugin Tunneled",
+            "db_type": "plugin",
+            "plugin_id": "io.dbx.example",
+            "host": "db.internal",
+            "port": 5432,
+            "username": "",
+            "password": "",
+            "transport_layers": [
+                {
+                    "type": "ssh",
+                    "id": "hop-1",
+                    "enabled": true,
+                    "host": "bastion.internal",
+                    "port": 22,
+                    "username": "ops",
+                    "password": "ssh-bastion-secret",
+                    "key_path": "/home/user/.ssh/id_ed25519",
+                    "key_passphrase": "ssh-key-passphrase"
+                },
+                {
+                    "type": "proxy",
+                    "id": "hop-2",
+                    "enabled": true,
+                    "proxy_type": "socks5",
+                    "host": "proxy.internal",
+                    "port": 1080,
+                    "username": "proxy-user",
+                    "password": "proxy-layer-secret"
+                },
+                {
+                    "type": "http_tunnel",
+                    "id": "hop-3",
+                    "enabled": true,
+                    "url": "https://tunnel.internal/bridge",
+                    "token": "http-tunnel-secret"
+                }
+            ]
+        }))
+        .unwrap();
+        let provider: PluginConnectionProviderContribution = serde_json::from_value(serde_json::json!({
+            "id": "example",
+            "label": "Example",
+            "database_type": "Plugin",
+            "capabilities": ["test", "connect"]
+        }))
+        .unwrap();
+
+        let params = plugin_connection_params(&config, &provider, "127.0.0.1", 54321, None).unwrap();
+        let serialized = params.to_string();
+        for secret in [
+            "ssh-bastion-secret",
+            "ssh-key-passphrase",
+            "/home/user/.ssh/id_ed25519",
+            "proxy-layer-secret",
+            "http-tunnel-secret",
+        ] {
+            assert!(!serialized.contains(secret), "{secret} leaked into plugin connection params");
+        }
+        assert_eq!(params["runtime"]["host"], "127.0.0.1");
+        assert_eq!(params["runtime"]["port"], 54321);
+        assert_eq!(config.transport_layers.len(), 3);
+        config.transport_layers.clear();
     }
 
     #[test]
