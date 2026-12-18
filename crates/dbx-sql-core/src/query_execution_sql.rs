@@ -493,9 +493,14 @@ const DANGEROUS_SQL_KEYWORDS: &[&str] =
 /// call can never hide a write for the exempted verbs.
 const WRITE_VERBS_WITH_SCALAR_FUNCTION_FORMS: &[&str] = &["replace", "insert"];
 
-pub fn contains_dangerous_sql_keyword(sql: &str) -> bool {
-    let source = strip_sql_comments_and_literals(sql).to_lowercase();
+fn contains_dangerous_sql_keyword_in_cleaned(cleaned: &str) -> bool {
+    let source = cleaned.to_lowercase();
     DANGEROUS_SQL_KEYWORDS.iter().any(|keyword| contains_dangerous_sql_verb(&source, keyword))
+}
+
+pub fn contains_dangerous_sql_keyword(sql: &str) -> bool {
+    let cleaned = strip_sql_comments_and_literals(sql);
+    contains_dangerous_sql_keyword_in_cleaned(&cleaned)
 }
 
 /// Match a write verb as a whole word. A verb called with parentheses is a
@@ -968,7 +973,7 @@ pub fn has_dialect_specific_write(sql: &str, database_type: DatabaseType) -> boo
 
 fn has_dialect_specific_write_statement(sql: &str, database_type: DatabaseType) -> bool {
     if is_mysql_compatible_database(database_type) {
-        let (cleaned, has_executable_comment) = strip_sql_comments_and_literals_with_metadata(sql, true, true);
+        let (cleaned, has_executable_comment) = strip_sql_comments_and_literals_with_metadata(sql, true, true, true);
         return has_executable_comment
             || contains_keyword_sequence(&cleaned, "INTO", "OUTFILE")
             || contains_keyword_sequence(&cleaned, "INTO", "DUMPFILE");
@@ -1012,8 +1017,12 @@ fn is_write_sql_statement(
     allow_mysql_checksum: bool,
 ) -> bool {
     // 1. Strip comments and string literals
-    let (cleaned, has_mysql_executable_comment) =
-        strip_sql_comments_and_literals_with_metadata(sql, detect_mysql_executable_comments, true);
+    let (cleaned, has_mysql_executable_comment) = strip_sql_comments_and_literals_with_metadata(
+        sql,
+        detect_mysql_executable_comments,
+        detect_mysql_executable_comments,
+        detect_mysql_executable_comments,
+    );
     // MySQL/MariaDB executable comments may contain arbitrary SQL, including
     // writes that are not represented by the outer statement (for example,
     // INTO OUTFILE inside a SELECT). Treat them as writes rather than
@@ -1039,7 +1048,7 @@ fn is_write_sql_statement(
 
     // Special handling for SET: allow safe variable assignments and session configuration
     if !starts_with_read && starts_with_keyword(&upper, "SET") {
-        return !is_safe_read_only_set(&upper, &cleaned) || contains_dangerous_sql_keyword(sql);
+        return !is_safe_read_only_set(&upper, &cleaned) || contains_dangerous_sql_keyword_in_cleaned(&cleaned);
     }
 
     // SHOW CREATE returns object metadata; CREATE is part of its read-only syntax.
@@ -1055,7 +1064,7 @@ fn is_write_sql_statement(
 
     // A statement is a write if it doesn't start with a read keyword,
     // or if it contains embedded dangerous keywords (e.g. CTE-wrapped writes like WITH ... AS (DELETE FROM ...))
-    !starts_with_read || contains_dangerous_sql_keyword(sql)
+    !starts_with_read || contains_dangerous_sql_keyword_in_cleaned(&cleaned)
 }
 
 fn starts_with_show_create(upper: &str) -> bool {
@@ -1429,7 +1438,7 @@ pub fn strip_sql_comments(sql: &str) -> String {
 }
 
 pub fn strip_sql_comments_and_literals(sql: &str) -> String {
-    strip_sql_comments_and_literals_with_metadata(sql, false, true).0
+    strip_sql_comments_and_literals_with_metadata(sql, false, true, false).0
 }
 
 /// [`strip_sql_comments_and_literals`] with `#` handled as a **code character**
@@ -1443,13 +1452,14 @@ pub fn strip_sql_comments_and_literals(sql: &str) -> String {
 /// caller keeps the MySQL-conservative default, so no other dialect's
 /// classification changes.
 pub(crate) fn strip_sql_comments_and_literals_keeping_hash(sql: &str) -> String {
-    strip_sql_comments_and_literals_with_metadata(sql, false, false).0
+    strip_sql_comments_and_literals_with_metadata(sql, false, false, false).0
 }
 
 fn strip_sql_comments_and_literals_with_metadata(
     sql: &str,
     detect_mysql_executable_comments: bool,
     hash_line_comments: bool,
+    backslash_escapes: bool,
 ) -> (String, bool) {
     let mut output = String::with_capacity(sql.len());
     let mut chars = sql.chars().peekable();
@@ -1484,6 +1494,11 @@ fn strip_sql_comments_and_literals_with_metadata(
         }
 
         if in_single_quote {
+            if backslash_escapes && ch == '\\' {
+                chars.next();
+                output.push(' ');
+                continue;
+            }
             if ch == '\'' {
                 if chars.peek() == Some(&'\'') {
                     chars.next();
@@ -1496,6 +1511,11 @@ fn strip_sql_comments_and_literals_with_metadata(
         }
 
         if in_double_quote {
+            if backslash_escapes && ch == '\\' {
+                chars.next();
+                output.push(' ');
+                continue;
+            }
             if ch == '"' {
                 if chars.peek() == Some(&'"') {
                     chars.next();
@@ -3797,5 +3817,18 @@ mod tests {
         ] {
             assert!(!mysql_statement_opens_explicit_transaction(sql), "expected non-opener: {sql}");
         }
+        assert!(is_write_sql_for_database("SELECT '\\'' /*!50000 INTO OUTFILE '/tmp/pwn' */", DatabaseType::Mysql));
+        assert!(has_dialect_specific_write("SELECT '\\'' /*!50000 INTO OUTFILE '/tmp/pwn' */", DatabaseType::Mysql));
+        assert!(has_dialect_specific_write("SELECT '\\'' INTO OUTFILE '/tmp/pwn'", DatabaseType::Mysql));
+        assert!(is_write_sql_for_database(
+            "WITH x AS (SELECT 1 # 1), y AS (DELETE FROM users RETURNING *) SELECT * FROM y",
+            DatabaseType::Postgres
+        ));
+        assert!(check_read_only(
+            "WITH x AS (SELECT 1 # 1), y AS (DELETE FROM users RETURNING *) SELECT * FROM y",
+            "PostgreSQL",
+            DatabaseType::Postgres
+        )
+        .is_err());
     }
 }
